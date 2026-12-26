@@ -9,6 +9,7 @@ name = "residue"
 path = "src/main.rs"
 
 [dependencies]
+sha2 = "0.10"
 ratatui = "0.30"
 procfs = "0.18"
 nix = { version = "0.31", features = ["signal", "user"] }

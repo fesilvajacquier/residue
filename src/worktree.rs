@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Verdict {
     Main,
@@ -151,7 +153,7 @@ impl Worktree {
         let Some(cwd) = cwd else { return false };
         match &self.path {
             Some(p) => cwd.starts_with(p),
-            None => db_key(cwd) == self.key,
+            None => db_keys(cwd).contains(&self.key),
         }
     }
 }
@@ -301,19 +303,15 @@ impl WorktreeScanner {
             .collect();
         let mut rows: Vec<Worktree> =
             par_map(jobs, SCAN_WORKERS, |(ctx, i, raw)| self.classify(ctx, i == 0, raw));
-        let mut by_key: HashMap<String, usize> = HashMap::new();
-        for (i, row) in rows.iter().enumerate() {
-            by_key.entry(row.key.clone()).or_insert(i);
-        }
+        let owners = DbOwners::new(rows.iter().map(|row| row.path.as_deref()));
         let mut dead: BTreeMap<String, Vec<Db>> = BTreeMap::new();
         for db in dbs.drain(..) {
             let Some(suffix) = db_suffix(&db.name) else { continue };
-            let owner = by_key
-                .get(suffix)
-                .or_else(|| shard_base(suffix).and_then(|base| by_key.get(base)));
-            match owner {
-                Some(&i) => rows[i].dbs.push(db),
-                None => dead.entry(suffix.to_string()).or_default().push(db),
+            match owners.of(suffix) {
+                [] => dead.entry(suffix.to_string()).or_default().push(db),
+                [i] => rows[*i].dbs.push(db),
+                // Two worktrees share the key: removing one must not drop the other's database.
+                _ => {}
             }
         }
         for (key, dbs) in dead {
@@ -740,6 +738,29 @@ fn psql(query: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Which worktrees a database suffix belongs to, by index in the order they were given.
+struct DbOwners(HashMap<String, Vec<usize>>);
+
+impl DbOwners {
+    fn new<'a>(paths: impl Iterator<Item = Option<&'a Path>>) -> Self {
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, path) in paths.enumerate() {
+            for key in path.map(db_keys).unwrap_or_default() {
+                by_key.entry(key).or_default().push(i);
+            }
+        }
+        Self(by_key)
+    }
+
+    fn of(&self, suffix: &str) -> &[usize] {
+        let suffix = suffix.strip_suffix("_qa_snapshot").unwrap_or(suffix);
+        self.0
+            .get(suffix)
+            .or_else(|| shard_base(suffix).and_then(|base| self.0.get(base)))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 fn db_suffix(name: &str) -> Option<&str> {
     let (_, suffix) = name.split_once("_wt_")?;
     // parallel_tests appends -N to the test database, so the shards belong to the same worktree.
@@ -764,19 +785,48 @@ fn label_from_db(name: &str) -> String {
         .to_string()
 }
 
-/// Must mirror the DB_SUFFIX derivation in the worktree hooks, or live DBs look dead.
+/// Must mirror every DB suffix derivation the repos use, or live databases look dead.
+pub fn db_keys(path: &Path) -> Vec<String> {
+    let mut keys = vec![db_key(path)];
+    let hashed = hashed_key(&dir_name(path));
+    if !keys.contains(&hashed) {
+        keys.push(hashed);
+    }
+    keys
+}
+
 pub fn db_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let raw = match text.split_once("/.claude/worktrees/") {
         Some((_, rest)) => rest.to_string(),
-        None => path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        None => dir_name(path),
     };
-    raw.chars()
+    sanitize(&raw).chars().take(30).collect()
+}
+
+/// boxfulapp's lib/worktree_database.rb: a name over 29 characters keeps 20 and ends in a hash.
+fn hashed_key(dir_name: &str) -> String {
+    let sanitized = sanitize(dir_name);
+    if sanitized.len() <= 29 {
+        return sanitized;
+    }
+    let hash: String = Sha256::digest(dir_name.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}_{hash}", &sanitized[..20])
+}
+
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(30)
         .collect()
 }
 
@@ -803,4 +853,44 @@ fn git_checked(dir: &Path, args: &[&str]) -> Result<(), String> {
 
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("failed").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: &str = "/wt/boxfulapp/fesilvajacquier-sc-2072-b93e6e73609d78b0";
+
+    fn owners(paths: &[&str]) -> DbOwners {
+        DbOwners::new(paths.iter().map(|p| Some(Path::new(*p))))
+    }
+
+    #[test]
+    fn a_long_name_owns_both_its_truncated_and_its_hashed_databases() {
+        let owners = owners(&["/wt/other", LONG]);
+        let keys = db_keys(Path::new(LONG));
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            for suffix in [key.clone(), format!("{key}_3"), format!("{key}_qa_snapshot")] {
+                assert_eq!(owners.of(&suffix), [1], "{suffix}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hashed_key_is_the_one_boxfulapp_derives() {
+        assert_eq!(hashed_key("fesilvajacquier-sc-2072-b93e6e73609d78b0"), "fesilvajacquier_sc_2_4315f3ff");
+        assert_eq!(hashed_key("t3-short"), "t3_short");
+    }
+
+    #[test]
+    fn a_database_two_worktrees_could_own_is_left_alone() {
+        let twins = ["/wt/a/t3-sc-1234-the-same-thirty-chars-one", "/wt/a/t3-sc-1234-the-same-thirty-chars-two"];
+        assert_eq!(owners(&twins).of(&db_key(Path::new(twins[0]))), [0, 1]);
+    }
+
+    #[test]
+    fn a_suffix_no_worktree_has_is_dead() {
+        assert!(owners(&[LONG]).of("t3_gone_a1b2c3d4").is_empty());
+    }
 }
